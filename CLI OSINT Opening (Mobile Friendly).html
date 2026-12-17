@@ -1,0 +1,694 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CLI OSINT: Jejak Digital — Jafar Games</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-navy: #0B0F19;
+      --bg-slate: #111827;
+      --cyan: #00F0FF;
+      --amber: #FFB000;
+      --text-main: #E5E7EB;
+      --text-muted: #6B7280;
+    }
+
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: var(--bg-navy);
+      color: var(--text-main);
+      font-family: 'JetBrains Mono', monospace;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    #introCanvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    /* Subtle CRT scanline overlay */
+    .scanlines {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        to bottom,
+        rgba(255, 255, 255, 0) 0px,
+        rgba(255, 255, 255, 0) 2px,
+        rgba(0, 0, 0, 0.16) 3px,
+        rgba(0, 0, 0, 0.16) 4px
+      );
+      z-index: 2;
+    }
+
+    /* Soft vignette */
+    .vignette {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: radial-gradient(circle at center, transparent 52%, rgba(5, 8, 15, 0.85) 100%);
+      z-index: 3;
+    }
+
+    /* HUD controls */
+    .hud-controls {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .btn-hud {
+      background: rgba(17, 24, 39, 0.78);
+      border: 1px solid rgba(0, 240, 255, 0.45);
+      color: var(--cyan);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      padding: 8px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+      transition: all 0.2s ease;
+    }
+
+    .btn-hud:hover,
+    .btn-hud:active {
+      background: rgba(0, 240, 255, 0.16);
+      border-color: var(--cyan);
+      box-shadow: 0 0 14px rgba(0, 240, 255, 0.35);
+    }
+
+    .btn-audio {
+      border-color: rgba(255, 176, 0, 0.45);
+      color: var(--amber);
+    }
+
+    .btn-audio:hover,
+    .btn-audio:active {
+      background: rgba(255, 176, 0, 0.16);
+      border-color: var(--amber);
+      box-shadow: 0 0 14px rgba(255, 176, 0, 0.35);
+    }
+
+    .hud-status {
+      position: fixed;
+      left: 16px;
+      bottom: 22px;
+      z-index: 10;
+      font-size: 10px;
+      color: rgba(0, 240, 255, 0.65);
+      letter-spacing: 0.08em;
+    }
+
+    /* Tata letak responsif khusus HP portrait agar status & tombol tidak bertabrakan */
+    @media (max-width: 520px) {
+      .hud-status {
+        left: 14px;
+        bottom: auto;
+        top: 16px;
+      }
+      .hud-controls {
+        right: 14px;
+        left: 14px;
+        justify-content: space-between;
+        bottom: 18px;
+      }
+      .btn-hud {
+        font-size: 11px;
+        padding: 10px 14px;
+      }
+    }
+
+    .fade-overlay {
+      position: fixed;
+      inset: 0;
+      background: var(--bg-navy);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.6s ease;
+      z-index: 20;
+    }
+
+    .fade-overlay.active {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="introCanvas"></canvas>
+  <div class="scanlines"></div>
+  <div class="vignette"></div>
+
+  <div class="hud-status" id="hudStatus">SYS_STATUS: INITIALIZING</div>
+
+  <div class="hud-controls">
+    <button class="btn-hud btn-audio" id="btnAudio" type="button">AUDIO: OFF</button>
+    <button class="btn-hud" id="btnSkip" type="button">SKIP INTRO &gt;&gt;</button>
+  </div>
+
+  <div class="fade-overlay" id="fadeOverlay"></div>
+
+  <script>
+    // =========================================================================
+    // KONFIGURASI NAVIGASI & SESI (ANTI-LOOP BACK)
+    // =========================================================================
+    const TARGET_GAME_URL = "game.html";
+    const INTRO_SEEN_KEY = "cli_osint_intro_seen_v4";
+
+    // Jika pemain sudah pernah melewati intro dalam sesi browser ini
+    // (misal menekan tombol Back), langsung arahkan ke game utama.
+    (function checkAlreadySeen() {
+      const params = new URLSearchParams(window.location.search);
+      const forceReplay = params.get("replay") === "1";
+
+      // Lewati auto-redirect jika dibuka di lingkungan preview (blob:/data:)
+      const isPreviewEnv = window.location.protocol === "blob:" || window.location.protocol === "data:";
+
+      if (!forceReplay && !isPreviewEnv && sessionStorage.getItem(INTRO_SEEN_KEY) === "1") {
+        try {
+          window.location.replace(TARGET_GAME_URL);
+        } catch (err) {
+          console.warn("Redirect skipped:", err.message);
+        }
+      }
+    })();
+
+    // =========================================================================
+    // AUDIO ENGINE (WEB AUDIO API SINTETIK)
+    // =========================================================================
+    class IntroAudio {
+      constructor() {
+        this.ctx = null;
+        this.enabled = false;
+      }
+
+      toggle() {
+        if (!this.ctx) {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return false;
+          this.ctx = new AudioCtx();
+        }
+        if (this.ctx.state === "suspended") {
+          this.ctx.resume();
+        }
+        this.enabled = !this.enabled;
+        if (this.enabled) {
+          this.playBeep(880, 0.05, 0.04, "sine");
+        }
+        return this.enabled;
+      }
+
+      playBeep(freq = 620, duration = 0.04, gainVal = 0.03, type = "square") {
+        if (!this.enabled || !this.ctx) return;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+        gain.gain.setValueAtTime(gainVal, this.ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.0001, this.ctx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start();
+        osc.stop(this.ctx.currentTime + duration);
+      }
+
+      playLockChime() {
+        if (!this.enabled || !this.ctx) return;
+        const notes = [440, 554.37, 659.25, 880];
+        notes.forEach((n, i) => {
+          setTimeout(() => this.playBeep(n, 0.25, 0.035, "sine"), i * 65);
+        });
+      }
+
+      playGlitch() {
+        if (!this.enabled || !this.ctx) return;
+        for (let i = 0; i < 4; i++) {
+          setTimeout(() => {
+            this.playBeep(120 + Math.random() * 680, 0.05, 0.04, "sawtooth");
+          }, i * 45);
+        }
+      }
+    }
+
+    const audio = new IntroAudio();
+
+    // =========================================================================
+    // SETUP CANVAS & STATE ANIMASI
+    // =========================================================================
+    const canvas = document.getElementById("introCanvas");
+    const ctx = canvas.getContext("2d");
+    const hudStatus = document.getElementById("hudStatus");
+    const fadeOverlay = document.getElementById("fadeOverlay");
+    const btnSkip = document.getElementById("btnSkip");
+    const btnAudio = document.getElementById("btnAudio");
+
+    let W = window.innerWidth;
+    let H = window.innerHeight;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    function resize() {
+      W = window.innerWidth;
+      H = window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = W * dpr;
+      canvas.height = H * dpr;
+      canvas.style.width = W + "px";
+      canvas.style.height = H + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    // Palet
+    const C_NAVY = "#0B0F19";
+    const C_CYAN = "#00F0FF";
+    const C_AMBER = "#FFB000";
+    const C_TEXT = "#E5E7EB";
+
+    // Durasi total ~9.5 detik
+    const TOTAL_DURATION = 9.5;
+    let startTime = performance.now();
+    let redirected = false;
+    let lockSoundPlayed = false;
+    let glitchSoundPlayed = false;
+    let lastTypeSound = 0;
+
+    // Nodes untuk efek jaringan pada Adegan 3
+    const nodes = [];
+    for (let i = 0; i < 24; i++) {
+      const angle = (Math.PI * 2 * i) / 24 + (Math.random() - 0.5) * 0.25;
+      const distFactor = 0.25 + Math.random() * 0.34;
+      nodes.push({
+        angle,
+        distFactor,
+        size: 2 + Math.random() * 2.5,
+        isAmber: i % 5 === 0,
+        speed: (Math.random() - 0.5) * 0.15
+      });
+    }
+
+    const terminalLines = [
+      "> INITIATING BSIDN_OSINT_CORE v4.0...",
+      "> VERIFYING CLEARANCE: ANALIS UTAMA [OK]",
+      "> CONNECTING TO SAT-LINK...",
+      "> DECRYPTING 40 DOSSIERS [READY]"
+    ];
+
+    const chars = "01ABCDEFGHIJKLMNOPQRSTUVWXYZ_#$%&*";
+
+    function decodeText(target, progress) {
+      const len = target.length;
+      const locked = Math.floor(len * progress);
+      let out = "";
+      for (let i = 0; i < len; i++) {
+        if (target[i] === " ") {
+          out += " ";
+        } else if (i < locked) {
+          out += target[i];
+        } else if (i < locked + 4) {
+          out += chars[Math.floor(Math.random() * chars.length)];
+        }
+      }
+      return out;
+    }
+
+    function redirectToGame() {
+      if (redirected) return;
+      redirected = true;
+      sessionStorage.setItem(INTRO_SEEN_KEY, "1");
+      fadeOverlay.classList.add("active");
+      setTimeout(() => {
+        const isPreviewEnv = window.location.protocol === "blob:" || window.location.protocol === "data:";
+        if (isPreviewEnv) {
+          hudStatus.textContent = "PREVIEW_MODE: REDIRECT -> " + TARGET_GAME_URL;
+          return;
+        }
+        try {
+          window.location.replace(TARGET_GAME_URL);
+        } catch (err) {
+          console.warn("Redirect failed:", err.message);
+          window.location.href = TARGET_GAME_URL;
+        }
+      }, 550);
+    }
+
+    btnSkip.addEventListener("click", redirectToGame);
+
+    btnAudio.addEventListener("click", () => {
+      const on = audio.toggle();
+      btnAudio.textContent = on ? "AUDIO: ON" : "AUDIO: OFF";
+    });
+
+    // Izinkan skip dengan Enter, Space, atau Escape
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " " || e.key === "Escape") {
+        redirectToGame();
+      }
+    });
+
+    // =========================================================================
+    // FUNGSI GAMBAR
+    // =========================================================================
+    function drawBackgroundGrid(alpha = 0.08) {
+      const step = W < 520 ? 36 : 48;
+      ctx.save();
+      ctx.strokeStyle = `rgba(0, 240, 255, ${alpha})`;
+      ctx.lineWidth = 1;
+
+      for (let x = 0; x < W; x += step) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, H);
+        ctx.stroke();
+      }
+      for (let y = 0; y < H; y += step) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(W, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawLissajous(cx, cy, radius, progress, time, alpha = 1) {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const steps = 420;
+      const maxSteps = Math.max(1, Math.floor(steps * Math.min(progress, 1)));
+
+      // Glow Kurva Cyan
+      ctx.beginPath();
+      for (let i = 0; i <= maxSteps; i++) {
+        const theta = (i / steps) * Math.PI * 2;
+        const x = cx + radius * Math.sin(3 * theta + Math.PI / 2);
+        const y = cy + radius * 0.72 * Math.sin(2 * theta);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.strokeStyle = C_CYAN;
+      ctx.lineWidth = W < 520 ? 2 : 2.4;
+      ctx.shadowColor = C_CYAN;
+      ctx.shadowBlur = 18;
+      ctx.stroke();
+
+      // Ujung trace bercahaya saat menggambar
+      if (progress < 1) {
+        const t = (maxSteps / steps) * Math.PI * 2;
+        const hx = cx + radius * Math.sin(3 * t + Math.PI / 2);
+        const hy = cy + radius * 0.72 * Math.sin(2 * t);
+        ctx.beginPath();
+        ctx.arc(hx, hy, 4, 0, Math.PI * 2);
+        ctx.fillStyle = "#FFFFFF";
+        ctx.shadowBlur = 24;
+        ctx.fill();
+      }
+
+      // Reticle Target Amber di pusat
+      const lockAlpha = Math.max(0, Math.min(1, (progress - 0.55) / 0.4));
+      if (lockAlpha > 0) {
+        ctx.save();
+        ctx.globalAlpha = alpha * lockAlpha;
+        ctx.translate(cx, cy);
+        ctx.rotate(time * 0.65);
+
+        const r1 = radius * 0.28;
+        const r2 = radius * 0.36;
+
+        ctx.strokeStyle = C_AMBER;
+        ctx.shadowColor = C_AMBER;
+        ctx.shadowBlur = 14;
+        ctx.lineWidth = 1.6;
+
+        ctx.setLineDash([10, 8]);
+        ctx.beginPath();
+        ctx.arc(0, 0, r2, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(0, 0, r1, 0, Math.PI * 2);
+        ctx.stroke();
+
+        for (let k = 0; k < 4; k++) {
+          ctx.rotate(Math.PI / 2);
+          ctx.beginPath();
+          ctx.moveTo(r1 - 6, 0);
+          ctx.lineTo(r2 + 8, 0);
+          ctx.stroke();
+        }
+
+        const pulse = 3.5 + Math.sin(time * 6) * 1.4;
+        ctx.beginPath();
+        ctx.arc(0, 0, pulse, 0, Math.PI * 2);
+        ctx.fillStyle = C_AMBER;
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+
+    function drawNodeNetwork(cx, cy, expandProgress, time, alpha) {
+      const baseScale = Math.min(W, H);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      nodes.forEach((n, idx) => {
+        const a = n.angle + time * n.speed;
+        const d = baseScale * n.distFactor * expandProgress;
+        const x = cx + Math.cos(a) * d;
+        const y = cy + Math.sin(a) * d;
+
+        ctx.strokeStyle = n.isAmber ? "rgba(255, 176, 0, 0.35)" : "rgba(0, 240, 255, 0.28)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+
+        const next = nodes[(idx + 1) % nodes.length];
+        const nx = cx + Math.cos(next.angle + time * next.speed) * (baseScale * next.distFactor * expandProgress);
+        const ny = cy + Math.sin(next.angle + time * next.speed) * (baseScale * next.distFactor * expandProgress);
+        ctx.strokeStyle = "rgba(0, 240, 255, 0.16)";
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(nx, ny);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(x, y, n.size, 0, Math.PI * 2);
+        ctx.fillStyle = n.isAmber ? C_AMBER : C_CYAN;
+        ctx.fill();
+      });
+      ctx.restore();
+    }
+
+    // =========================================================================
+    // LOOP ANIMASI UTAMA
+    // =========================================================================
+    function render(now) {
+      const t = (now - startTime) / 1000;
+      const cx = W / 2;
+      const cy = H / 2;
+      const baseRadius = Math.min(W * 0.32, H * 0.22);
+      const maxTextW = Math.max(220, W - 36);
+
+      ctx.fillStyle = C_NAVY;
+      ctx.fillRect(0, 0, W, H);
+
+      drawBackgroundGrid(t < 1.8 ? 0.04 : 0.085);
+
+      // -----------------------------------------------------------------------
+      // ADEGAN 0: JAFAR GAMES PRESENTS (0.0 – 1.8s)
+      // -----------------------------------------------------------------------
+      if (t < 1.8) {
+        hudStatus.textContent = "SYS_STATUS: STUDIO_ID";
+        const alphaIn = Math.min(1, t / 0.45);
+        const alphaOut = t > 1.35 ? Math.max(0, 1 - (t - 1.35) / 0.45) : 1;
+        const alpha = alphaIn * alphaOut;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        const studioTitle = decodeText("JAFAR GAMES", Math.min(1, t / 0.85));
+        ctx.font = `700 ${Math.max(22, Math.min(44, W * 0.065))}px 'JetBrains Mono', monospace`;
+        ctx.fillStyle = C_CYAN;
+        ctx.shadowColor = C_CYAN;
+        ctx.shadowBlur = 18;
+        ctx.fillText(studioTitle, cx, cy - 12, maxTextW);
+
+        ctx.shadowBlur = 0;
+        ctx.font = `600 ${Math.max(11, Math.min(14, W * 0.025))}px 'JetBrains Mono', monospace`;
+        ctx.fillStyle = C_AMBER;
+        ctx.fillText("P R E S E N T S", cx, cy + 26, maxTextW);
+
+        const barW = Math.min(340, W - 48);
+        const sweepY = cy - 60 + (t / 1.8) * 140;
+        ctx.fillStyle = "rgba(0, 240, 255, 0.28)";
+        ctx.fillRect(cx - barW / 2, sweepY, barW, 2);
+        ctx.restore();
+      }
+
+      // -----------------------------------------------------------------------
+      // ADEGAN 1: BOOTING TERMINAL (1.8 – 3.8s)
+      // -----------------------------------------------------------------------
+      else if (t < 3.8) {
+        hudStatus.textContent = "SYS_STATUS: BOOTING_CORE";
+        const lt = t - 1.8;
+        const blockW = Math.min(520, W - 40);
+        const startX = Math.max(20, cx - blockW / 2);
+        const lineGap = W < 520 ? 28 : 32;
+        const startY = cy - (terminalLines.length * lineGap) / 2;
+
+        ctx.save();
+        ctx.textAlign = "left";
+        ctx.font = `600 ${Math.max(10, Math.min(15, W * 0.027))}px 'JetBrains Mono', monospace`;
+
+        terminalLines.forEach((line, idx) => {
+          const lineStart = idx * 0.35;
+          const lineDur = 0.55;
+          const p = Math.max(0, Math.min(1, (lt - lineStart) / lineDur));
+          if (p > 0) {
+            const visible = line.slice(0, Math.floor(line.length * p));
+            ctx.fillStyle = idx === 1 ? C_AMBER : C_CYAN;
+            ctx.fillText(visible, startX, startY + idx * lineGap, blockW);
+
+            if (p < 1 && now - lastTypeSound > 65) {
+              audio.playBeep(700 + Math.random() * 220, 0.025, 0.02, "square");
+              lastTypeSound = now;
+            }
+          }
+        });
+
+        if (Math.floor(t * 6) % 2 === 0) {
+          ctx.fillStyle = C_CYAN;
+          ctx.fillRect(startX, startY + terminalLines.length * lineGap - 10, 9, 14);
+        }
+        ctx.restore();
+      }
+
+      // -----------------------------------------------------------------------
+      // ADEGAN 2: LOGO THE ALL-SEEING LISSAJOUS (3.8 – 6.2s)
+      // -----------------------------------------------------------------------
+      else if (t < 6.2) {
+        hudStatus.textContent = "SYS_STATUS: CALIBRATING_LISSAJOUS";
+        const lt = t - 3.8;
+        const drawProgress = Math.min(1, lt / 1.8);
+
+        if (drawProgress >= 0.9 && !lockSoundPlayed) {
+          audio.playLockChime();
+          lockSoundPlayed = true;
+        }
+
+        drawLissajous(cx, cy, baseRadius, drawProgress, t, 1);
+
+        ctx.save();
+        ctx.textAlign = "center";
+        ctx.font = `600 ${Math.max(10, Math.min(12, W * 0.025))}px 'JetBrains Mono', monospace`;
+        ctx.fillStyle = "rgba(0, 240, 255, 0.72)";
+        ctx.fillText("x(t) = A·sin(3t + π/2)  |  y(t) = B·sin(2t)", cx, cy + baseRadius + 40, maxTextW);
+        ctx.restore();
+      }
+
+      // -----------------------------------------------------------------------
+      // ADEGAN 3: NODE NETWORK & GLITCH MATA-DEWA (6.2 – 7.8s)
+      // -----------------------------------------------------------------------
+      else if (t < 7.8) {
+        hudStatus.textContent = "SYS_STATUS: ANOMALY_DETECTED";
+        const lt = t - 6.2;
+        const expand = Math.min(1, lt / 0.8);
+
+        drawNodeNetwork(cx, cy, expand, t, 0.75);
+        drawLissajous(cx, cy, baseRadius * 0.95, 1, t, 0.9);
+
+        if (lt > 0.45 && lt < 1.25) {
+          if (!glitchSoundPlayed) {
+            audio.playGlitch();
+            glitchSoundPlayed = true;
+          }
+          const ox = (Math.random() - 0.5) * 12;
+          const oy = (Math.random() - 0.5) * 5;
+          ctx.save();
+          ctx.textAlign = "center";
+          ctx.font = `700 ${Math.max(12, Math.min(22, W * 0.032))}px 'JetBrains Mono', monospace`;
+          ctx.fillStyle = "rgba(255, 176, 0, 0.92)";
+          ctx.shadowColor = C_AMBER;
+          ctx.shadowBlur = 14;
+          ctx.fillText("PROJECT: MATA-DEWA // ZERO-KARSA DETECTED", cx + ox, cy + oy, maxTextW);
+          ctx.restore();
+
+          ctx.fillStyle = "rgba(0, 240, 255, 0.14)";
+          for (let g = 0; g < 3; g++) {
+            const gy = Math.random() * H;
+            ctx.fillRect(0, gy, W, 2 + Math.random() * 5);
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // ADEGAN 4: JUDUL UTAMA & TRANSISI KE GAME (7.8 – 9.5s)
+      // -----------------------------------------------------------------------
+      else {
+        hudStatus.textContent = "SYS_STATUS: ACCESS_GRANTED";
+        const lt = t - 7.8;
+        const alphaIn = Math.min(1, lt / 0.55);
+
+        drawNodeNetwork(cx, cy, 1, t, 0.25);
+        drawLissajous(cx, cy - 10, baseRadius * 0.85, 1, t, 0.28);
+
+        ctx.save();
+        ctx.globalAlpha = alphaIn;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        ctx.font = `600 ${Math.max(10, Math.min(14, W * 0.025))}px 'JetBrains Mono', monospace`;
+        ctx.fillStyle = C_AMBER;
+        ctx.fillText("BSIDN // DIVISI INTELIJEN SIBER", cx, cy - 38, maxTextW);
+
+        ctx.font = `700 ${Math.max(20, Math.min(48, W * 0.06))}px 'JetBrains Mono', monospace`;
+        ctx.fillStyle = C_TEXT;
+        ctx.shadowColor = C_CYAN;
+        ctx.shadowBlur = 22;
+        ctx.fillText("CLI OSINT: JEJAK DIGITAL", cx, cy + 6, maxTextW);
+
+        ctx.shadowBlur = 0;
+        ctx.font = `400 ${Math.max(11, Math.min(14, W * 0.028))}px 'Inter', sans-serif`;
+        ctx.fillStyle = "rgba(229, 231, 235, 0.72)";
+        ctx.fillText("40 Kasus Investigasi  •  Created by Jafar Games", cx, cy + 48, maxTextW);
+        ctx.restore();
+
+        if (t >= TOTAL_DURATION) {
+          redirectToGame();
+        }
+      }
+
+      if (!redirected) {
+        requestAnimationFrame(render);
+      }
+    }
+
+    requestAnimationFrame(render);
+  </script>
+</body>
+</html>
